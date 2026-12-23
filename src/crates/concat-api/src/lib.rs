@@ -28,6 +28,8 @@
 //! once and the job reports through the [`EventSink`] the API was made
 //! with, from that thread, which is why the sink must be `Send + Sync`.
 
+mod analyze;
+mod compare;
 #[cfg(feature = "schema")]
 mod contract;
 mod job;
@@ -59,11 +61,12 @@ use concat_host::{ProjectInfo, Session, Titles, lock, media, projects};
 pub use wire::{Command, VideoSettings};
 
 pub use message::{
-    API_VERSION, ApiError, CaptionEditOp, CaptionInfo, CaptionLayoutChange, CaptionLayoutInfo,
-    CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo, CaptionsEdited, ClipBounds,
-    Dirs, Done, EditorView, ErrorCode, Event, ExportSpec, Fill, JobState, JobStatus, ModelInfo,
-    ModelsInfo, PackageInfo, ParamInfo, PeaksInfo, Picture, Reply, Request, Response, SettingsView,
-    ShapeCard, Started, VersionInfo, VoiceItem, Written,
+    API_VERSION, ApiError, BeatInfo, CaptionEditOp, CaptionInfo, CaptionLayoutChange,
+    CaptionLayoutInfo, CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo,
+    CaptionsEdited, ClipBounds, Comparison, CutInfo, CutKind, Dirs, Done, EditorView, ErrorCode,
+    Event, ExportSpec, Fill, JobState, JobStatus, MediaAnalysis, ModelInfo, ModelsInfo, Moment,
+    PackageInfo, ParamInfo, PeaksInfo, Picture, Reply, Request, Response, SettingsView, ShapeCard,
+    ShotInfo, SoundInfo, Span, Started, VersionInfo, VoiceItem, Written,
 };
 
 /// The export sheet's middle quality, and what an export gets when the
@@ -74,7 +77,7 @@ const DEFAULT_PRESET: &str = "medium";
 
 /// What every build of the API serves, before what is decided by the
 /// build or the embedder is added; see [`VersionInfo::capabilities`].
-const CAPABILITIES: &[&str] = &["events", "captions", "models", "speech"];
+const CAPABILITIES: &[&str] = &["events", "captions", "models", "speech", "analysis"];
 
 /// The JSON Schema of [`Request`]: one alternative per method, each the
 /// object its params are with `method` naming it, and every type a request
@@ -582,6 +585,27 @@ impl Api {
                 count,
                 height,
             } => Ok(Reply::Picture(filmstrip(&file, from, to, count, height)?)),
+            Request::MediaFrame { file, time, width } => {
+                Ok(Reply::Picture(analyze::frame(&file, time, width)?))
+            }
+            Request::MediaAnalyze { file } => Ok(Reply::Started(self.analyze(file)?)),
+            Request::MediaCancel { job } => {
+                self.cancel_analysis(&job)?;
+                Ok(Reply::Done(Done {}))
+            }
+            Request::PreviewCompare {
+                path,
+                file,
+                times,
+                offset,
+                height,
+            } => Ok(Reply::Comparison(self.compare(
+                &path,
+                &file,
+                &times,
+                offset.unwrap_or(0.0),
+                height,
+            )?)),
             Request::MediaPeaks {
                 path,
                 file,
@@ -1141,14 +1165,7 @@ impl Api {
         size: Option<(u32, u32)>,
     ) -> Result<Picture, ApiError> {
         let (width, height, pixels) = self.pixels(path, time, size)?;
-        let mut png = Vec::new();
-        encode_png(&mut png, width, height, &pixels)
-            .map_err(|error| ApiError::failed(format!("could not encode the frame: {error}")))?;
-        Ok(Picture {
-            width,
-            height,
-            png: base64::engine::general_purpose::STANDARD.encode(png),
-        })
+        encode_picture(width, height, &pixels)
     }
 
     /// The composited RGBA frame at `time`.
@@ -1526,13 +1543,32 @@ impl Api {
         label: &'static str,
         work: impl FnOnce() -> Event + Send + 'static,
     ) -> Result<Started, ApiError> {
+        self.stoppable(started, label, 1, move |_, _| work())
+    }
+
+    /// [`Api::background`] for work that watches the job's stop flag and
+    /// can use up to `most` cores: it is handed the flag and how many
+    /// cores it was given.
+    fn stoppable(
+        &mut self,
+        started: Started,
+        label: &'static str,
+        most: usize,
+        work: impl FnOnce(&std::sync::atomic::AtomicBool, usize) -> Event + Send + 'static,
+    ) -> Result<Started, ApiError> {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.book
-            .start(JobStatus::running(&started.job, &started.path, ""), cancel);
+        self.book.start(
+            JobStatus::running(&started.job, &started.path, ""),
+            Arc::clone(&cancel),
+        );
         let events = Arc::clone(&self.events);
         use concat_host::jobs::sched::{End, Job, Lane};
         let ticket = concat_host::jobs::scheduler().submit_then(
-            Job::infallible(Lane::Background, move |_| events(work())).label(label),
+            Job::infallible(Lane::Background, move |context| {
+                events(work(&cancel, context.threads()));
+            })
+            .label(label)
+            .threads(most),
             |_| {},
         );
         if let Some(End::Refused(why)) = ticket.end() {
@@ -2730,6 +2766,18 @@ fn write_png(output: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()
         .map_err(|error| could_not(&error))
 }
 
+/// RGBA pixels as a [`Picture`], to hand back inline.
+fn encode_picture(width: u32, height: u32, pixels: &[u8]) -> Result<Picture, ApiError> {
+    let mut png = Vec::new();
+    encode_png(&mut png, width, height, pixels)
+        .map_err(|error| ApiError::failed(format!("could not encode the frame: {error}")))?;
+    Ok(Picture {
+        width,
+        height,
+        png: base64::engine::general_purpose::STANDARD.encode(png),
+    })
+}
+
 /// Encodes RGBA pixels as a PNG into `sink`.
 fn encode_png(
     sink: impl std::io::Write,
@@ -2867,7 +2915,7 @@ mod tests {
         assert_eq!(base.api_version, API_VERSION);
         assert_eq!(
             base.capabilities,
-            ["events", "captions", "models", "speech"].map(str::to_owned)
+            ["events", "captions", "models", "speech", "analysis"].map(str::to_owned)
         );
         assert!(!base.capabilities.iter().any(|name| name == "gpu"));
 
@@ -2882,6 +2930,7 @@ mod tests {
                 "captions",
                 "models",
                 "speech",
+                "analysis",
                 "json-rpc",
                 "unix-socket"
             ]),

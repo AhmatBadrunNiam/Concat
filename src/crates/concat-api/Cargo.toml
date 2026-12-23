@@ -11,10 +11,13 @@ concat-core.workspace = true
 concat-doc.workspace = true
 concat-effects.workspace = true
 concat-export.workspace = true
+# Shots and sound, for media.analyze.
+concat-footage.workspace = true
 concat-host.workspace = true
 # Transcription, for captions.transcribe: whisper.cpp, run on the
 # scheduler's background lane like the window's Captions sheet.
-concat-speech.workspace = true
+# `beats` is media.analyze's.
+concat-speech = { workspace = true, features = ["beats"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 # The frame method hands back a PNG: the one picture format every
@@ -30,6 +33,8 @@ schemars = { workspace = true, optional = true }
 schema = ["dep:schemars", "concat-host/schema"]
 
 [dev-dependencies]
+# Makes the video the analysis is tried on.
+concat-media.workspace = true
 tempfile = "3"
 
 [lints]

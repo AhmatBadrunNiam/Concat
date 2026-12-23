@@ -19,6 +19,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde_json::json;
+
 use crate::message::{ApiError, ErrorCode, Event, JobState, JobStatus};
 
 /// How many finished jobs are remembered, oldest forgotten first.
@@ -106,6 +108,7 @@ impl Book {
             | Event::CaptionsFailed { error, .. }
             | Event::ModelsFailed { error, .. }
             | Event::SpeechFailed { error, .. }
+            | Event::MediaFailed { error, .. }
             | Event::ReverseFailed { error, .. } => {
                 status.state = if error.code == ErrorCode::Cancelled {
                     JobState::Cancelled
@@ -120,16 +123,37 @@ impl Book {
                 status.stage = Some(stage.clone());
                 status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
             }
-            Event::CaptionsDone { .. } | Event::ModelsDone { .. } => {
+            Event::CaptionsDone {
+                clip_id, segments, ..
+            } => {
+                status.state = JobState::Done;
+                status.fraction = 1.0;
+                status.result = Some(json!({ "clipId": clip_id, "segments": segments }));
+            }
+            Event::ModelsDone { .. } => {
                 status.state = JobState::Done;
                 status.fraction = 1.0;
             }
-            Event::SpeechDone { file, .. } | Event::ReverseDone { file, .. } => {
+            Event::MediaDone { analysis, .. } => {
+                status.state = JobState::Done;
+                status.fraction = 1.0;
+                status.result = Some(json!(analysis));
+            }
+            Event::SpeechDone { file, duration, .. } => {
+                status.state = JobState::Done;
+                status.output = file.clone();
+                status.fraction = 1.0;
+                status.result = Some(json!({ "file": file, "duration": duration }));
+            }
+            Event::ReverseDone { file, .. } => {
                 status.state = JobState::Done;
                 status.output = file.clone();
                 status.fraction = 1.0;
             }
             Event::SpeechProgress {
+                stage, fraction, ..
+            }
+            | Event::MediaProgress {
                 stage, fraction, ..
             } => {
                 status.stage = Some(stage.clone());
@@ -190,6 +214,16 @@ impl Book {
     /// How many jobs are running: begun and not yet finished.
     pub(crate) fn running(&self) -> usize {
         self.inner().running.len()
+    }
+
+    /// Raises one running job's stop flag. Whether it was running.
+    pub(crate) fn cancel(&self, job: &str) -> bool {
+        let inner = self.inner();
+        let flag = inner.running.get(job);
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        flag.is_some()
     }
 
     /// Raises every running job's stop flag. How many there were.

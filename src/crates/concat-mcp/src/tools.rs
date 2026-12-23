@@ -91,6 +91,8 @@ pub enum Reply {
     Raw,
     /// An editor view, as [`summary::view`].
     Summary,
+    /// The picture in it as an image, and the rest as the API sent it.
+    Picture,
 }
 
 /// One tool.
@@ -167,7 +169,7 @@ impl Tool {
 
 /// Every tool, in the order `tools/list` gives them.
 pub fn catalogue() -> Vec<Tool> {
-    use Reply::{Raw, Summary};
+    use Reply::{Picture, Raw, Summary};
     vec![
         Tool {
             name: "concat_version",
@@ -257,6 +259,75 @@ pub fn catalogue() -> Vec<Tool> {
             Summary,
         )
         .idempotent(),
+        method(
+            "media_frame",
+            "Look at a media file",
+            "One frame of a video or image file at `time` seconds, as an image to look at. For studying a reference video: read its words, colours, layout and fonts here. `width` is 1280 when absent; ask for more to read small text.",
+            "media.frame",
+            Picture,
+        )
+        .reading(),
+        method(
+            "media_filmstrip",
+            "Skim a video file",
+            "`count` pictures (1-60) from a video file side by side as one image, evenly across `from`..`to` seconds of it, each `height` pixels tall (16-240). The quick way to see how a shot moves or what a video holds; `media_frame` shows one moment in full.",
+            "media.filmstrip",
+            Picture,
+        )
+        .reading(),
+        method(
+            "media_analyze",
+            "Take a video apart",
+            "Finds what a finished video or sound file is made of, so it can be rebuilt: every cut (a hard cut, a fade or a dissolve, with its span), each shot's motion, camera speed, brightness and sharpness, loudness over time, where somebody speaks, tempo and every beat. Changes no project. Returns a `job` at once; `job_wait` returns what was found in `result`.",
+            "media.analyze",
+            Raw,
+        ),
+        Tool {
+            name: "job_wait",
+            title: "Wait for a job",
+            description: "Waits for a job to end - `media_analyze`, `captions_transcribe`, `speech_speak` or an export - up to `timeoutSeconds` (60 by default, 600 at most), and returns its status: `state` (\"running\", \"done\", \"cancelled\" or \"failed\"), and once done what it found or made in `result`. If it is still running when the time is up, call it again.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            action: Action::ExportWait,
+        },
+        method(
+            "models_list",
+            "List speech models",
+            "The speech models: `transcribers` for `captions_transcribe`, `speech` and the `voices` they read with for `speech_speak`. Only one with `downloaded: true` can be used; the user downloads the others in Concat's Settings.",
+            "models.list",
+            Raw,
+        )
+        .reading(),
+        method(
+            "captions_transcribe",
+            "Hear what is said",
+            "Transcribes the speech in one clip with an installed model (`model`, a downloaded transcriber's id from `models_list`). Nothing is placed. Returns a `job`; `job_wait` returns `result` with the `clipId` and the `segments`, each timed and with its words timed, ready for `captions_place`.",
+            "captions.transcribe",
+            Raw,
+        ),
+        method(
+            "captions_place",
+            "Place heard captions",
+            "Puts transcribed `segments` (from `captions_transcribe`, corrected if need be) over the clip they were heard in as word-timed captions, in one undoable step. `style` is an id from `captions_styles`. For captions with times of your own, use `captions_add`.",
+            "captions.place",
+            Summary,
+        ),
+        method(
+            "captions_styles",
+            "List caption styles",
+            "Every caption style - its id, layout, look, and how its words move as they are said - for `captions_place`'s `style`.",
+            "captions.styles",
+            Raw,
+        )
+        .reading(),
+        method(
+            "speech_speak",
+            "Read text aloud",
+            "Reads `text` into a sound file in the project's folder, with a downloaded speech `model` and one of its family's `voice` ids, both from `models_list`. Returns a `job`; `job_wait` returns `result` with the `file` and its `duration`. Then `media_import` the file and `clip_add` it.",
+            "speech.speak",
+            Raw,
+        ),
         method(
             "edit_apply",
             "Apply an edit",
@@ -526,6 +597,14 @@ pub fn catalogue() -> Vec<Tool> {
             idempotent: true,
             action: Action::PreviewFrame,
         },
+        method(
+            "preview_compare",
+            "Compare with a video",
+            "Holds the timeline against a reference `file` at up to 12 `times` (timeline seconds; `offset` is added to find the same moment in the file). The image has a column for each time: the reference on top, the timeline under it, their difference at the bottom, black where they match. Each moment has `similarity` (light and shape, 1 is the same) and `colorDifference` (0 is the same). Look at the image as well as the numbers: they do not know which difference matters.",
+            "preview.compare",
+            Picture,
+        )
+        .reading(),
     ]
 }
 
@@ -548,6 +627,24 @@ impl Outcome {
             structured: value.is_object().then_some(value),
             is_error: false,
         }
+    }
+
+    /// A reply that is a picture, or has one in its `picture` field: the
+    /// PNG as an image to look at, and the rest as JSON without it.
+    fn picture(mut value: Value) -> Outcome {
+        let holder = match value.get_mut("picture") {
+            Some(held) => held.as_object_mut(),
+            None => value.as_object_mut(),
+        };
+        let png = holder.and_then(|picture| picture.remove("png"));
+        let mut outcome = Outcome::json(value);
+        if let Some(png) = png {
+            outcome.content.insert(
+                0,
+                json!({ "type": "image", "data": png, "mimeType": "image/png" }),
+            );
+        }
+        outcome
     }
 
     fn error(error: &ApiError) -> Outcome {
@@ -756,10 +853,11 @@ fn run(tool: &Tool, arguments: Value, context: Context<'_>) -> Result<Outcome, A
     match tool.action {
         Action::Method { method, reply } => {
             let result = backend.call(request(method, arguments)?)?;
-            Ok(Outcome::json(match reply {
-                Reply::Raw => result,
-                Reply::Summary => summary::view(&result),
-            }))
+            Ok(match reply {
+                Reply::Raw => Outcome::json(result),
+                Reply::Summary => Outcome::json(summary::view(&result)),
+                Reply::Picture => Outcome::picture(result),
+            })
         }
         Action::Command { op } => {
             let result = backend.call(edit(op, arguments)?)?;
@@ -941,11 +1039,11 @@ fn export_wait(
         if cancelled.load(Ordering::Relaxed) {
             return Err(ApiError::new(
                 ErrorCode::Cancelled,
-                "stopped waiting; the export goes on",
+                "stopped waiting; the job goes on",
             ));
         }
         if Instant::now() >= until {
-            current["note"] = json!("still running: call export_wait again, or export_status");
+            current["note"] = json!("still running: wait again, or ask export_status");
             return Ok(Outcome::json(current));
         }
         std::thread::sleep(POLL);
@@ -1158,6 +1256,34 @@ mod tests {
                 "preview_frame",
                 json!({ "path": "/tmp/Cut", "time": 1.5, "width": 320, "height": 180 }),
             ),
+            (
+                "preview_compare",
+                json!({ "path": "/tmp/Cut", "file": "/tmp/a.mp4", "times": [0.5, 2.0], "offset": 10.0, "height": 240 }),
+            ),
+            (
+                "media_frame",
+                json!({ "file": "/tmp/a.mp4", "time": 1.5, "width": 1280 }),
+            ),
+            (
+                "media_filmstrip",
+                json!({ "file": "/tmp/a.mp4", "from": 0.0, "to": 4.0, "count": 8, "height": 120 }),
+            ),
+            ("media_analyze", json!({ "file": "/tmp/a.mp4" })),
+            ("job_wait", json!({ "job": "j1", "timeoutSeconds": 5 })),
+            ("models_list", json!({})),
+            (
+                "captions_transcribe",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "model": "base", "language": "id" }),
+            ),
+            (
+                "captions_place",
+                json!({ "path": "/tmp/Cut", "clipId": "c1", "segments": [{ "start": 0.0, "end": 1.0, "text": "Halo semua", "words": [{ "start": 0.0, "end": 0.5, "text": "Halo" }, { "start": 0.5, "end": 1.0, "text": "semua" }] }], "style": "concat.pop" }),
+            ),
+            ("captions_styles", json!({})),
+            (
+                "speech_speak",
+                json!({ "path": "/tmp/Cut", "text": "Halo", "model": "m", "voice": 1, "speed": 1.0 }),
+            ),
         ]
     }
 
@@ -1237,6 +1363,23 @@ mod tests {
             captions(json!({ "path": "/p", "captions": [{ "start": 2, "end": 1, "text": "x" }] }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_picture_is_an_image_and_the_rest_is_without_its_bytes() {
+        let nested = Outcome::picture(json!({
+            "similarity": 0.5,
+            "picture": { "width": 2, "height": 1, "png": "AAAA" },
+        }));
+        assert_eq!(nested.content[0]["type"], "image");
+        assert_eq!(nested.content[0]["data"], "AAAA");
+        assert_eq!(
+            nested.structured,
+            Some(json!({ "similarity": 0.5, "picture": { "width": 2, "height": 1 } }))
+        );
+        let plain = Outcome::picture(json!({ "width": 2, "height": 1, "png": "AAAA" }));
+        assert_eq!(plain.content[0]["data"], "AAAA");
+        assert_eq!(plain.structured, Some(json!({ "width": 2, "height": 1 })));
     }
 
     /// A backend that answers each `export.status` with the next of

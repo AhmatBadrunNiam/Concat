@@ -346,6 +346,36 @@ pub enum Request {
         /// Their height in pixels, 16 to 240.
         height: u32,
     },
+    /// One frame of a video or image file, as the file has it: what a
+    /// caller looks at to rebuild a video it was given.
+    #[serde(rename = "media.frame")]
+    MediaFrame {
+        /// The video or image file.
+        file: String,
+        /// Seconds into it.
+        time: f64,
+        /// The picture's width in pixels, 16 to 3840, its height following
+        /// the file's shape; 1280 when absent.
+        #[serde(default)]
+        width: Option<u32>,
+    },
+    /// Takes a video or sound file apart, as a job: where its picture cuts
+    /// and how, what each shot is like, how loud it is, where somebody
+    /// speaks, its tempo and beats. [`Event::MediaProgress`] as it goes,
+    /// ending in [`Event::MediaDone`] or [`Event::MediaFailed`]. No
+    /// project is needed or changed.
+    #[serde(rename = "media.analyze")]
+    MediaAnalyze {
+        /// The file.
+        file: String,
+    },
+    /// Stops a running analysis. Its job then ends with
+    /// [`Event::MediaFailed`] carrying [`ErrorCode::Cancelled`].
+    #[serde(rename = "media.cancel")]
+    MediaCancel {
+        /// The job [`Started`] named.
+        job: String,
+    },
     /// The loudness outline of a file's sound: the lowest and highest
     /// sample in each slice of it, `per_second` slices a second, what a
     /// waveform is drawn from. Cached in the project's folder when `path`
@@ -527,6 +557,24 @@ pub enum Request {
         #[serde(default)]
         width: Option<u32>,
         /// Frame height; the timeline's when absent.
+        #[serde(default)]
+        height: Option<u32>,
+    },
+    /// Holds the timeline against a video it is meant to look like: both
+    /// pictures at each instant, and how alike they are.
+    #[serde(rename = "preview.compare")]
+    PreviewCompare {
+        /// The project folder.
+        path: String,
+        /// The video or image to compare with.
+        file: String,
+        /// The timeline instants, in seconds; 1 to 12 of them.
+        times: Vec<f64>,
+        /// Seconds added to each instant to find the same moment in
+        /// `file`; 0 when absent.
+        #[serde(default)]
+        offset: Option<f64>,
+        /// How tall each picture is, 90 to 720 pixels; 240 when absent.
         #[serde(default)]
         height: Option<u32>,
     },
@@ -803,6 +851,150 @@ pub enum Reply {
     Captions(Vec<CaptionInfo>),
     /// [`Request::CaptionsEdit`].
     CaptionsEdited(Box<CaptionsEdited>),
+    /// [`Request::PreviewCompare`].
+    Comparison(Comparison),
+}
+
+/// What [`Request::MediaAnalyze`] found in a file. Times are the file's
+/// own seconds.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaAnalysis {
+    /// The file.
+    pub file: String,
+    /// How long it is.
+    pub seconds: f64,
+    /// Where one shot gives way to the next, in order; empty for a sound.
+    pub cuts: Vec<CutInfo>,
+    /// The shots, in order, one more than there are cuts; empty for a
+    /// sound.
+    pub shots: Vec<ShotInfo>,
+    /// What it sounds like; absent when it has no sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<SoundInfo>,
+}
+
+/// Where the picture changes from one shot to the next.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutInfo {
+    /// Where the new shot starts: its first frame, or the middle of a fade
+    /// or a dissolve.
+    pub at: f64,
+    /// How it changes.
+    pub kind: CutKind,
+    /// Where a fade or a dissolve begins; `at` for a cut.
+    pub from: f64,
+    /// Where a fade or a dissolve ends; `at` for a cut.
+    pub to: f64,
+}
+
+/// How the picture goes from one shot to the next.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CutKind {
+    /// From one frame to the next.
+    Cut,
+    /// Through black, or near it.
+    Fade,
+    /// One shot through the other.
+    Dissolve,
+}
+
+/// One shot, and what it is like.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShotInfo {
+    /// Where it starts.
+    pub from: f64,
+    /// Where it ends.
+    pub to: f64,
+    /// How much moves in it, the camera's movement taken out: under 0.05
+    /// is still, a person talking about 0.1, a crowd or a dance past 0.3.
+    pub motion: f32,
+    /// How fast the camera moves, in picture widths a second.
+    pub camera: f32,
+    /// How bright it is, black 0 to white 1.
+    pub brightness: f32,
+    /// How sharp it is: focused is past 0.25, blurred under 0.1.
+    pub sharpness: f32,
+}
+
+/// What a file sounds like.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundInfo {
+    /// The loudest moment of each slice, in decibels under full scale, 0
+    /// down to -100.
+    pub loudness: Vec<i8>,
+    /// Slices a second in `loudness`.
+    pub loudness_per_second: u32,
+    /// Where somebody speaks, in order.
+    pub speech: Vec<Span>,
+    /// Beats a minute, when there is a beat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<f64>,
+    /// Every beat, in order.
+    pub beats: Vec<BeatInfo>,
+}
+
+/// A stretch of a file, in its seconds.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Span {
+    /// Where it starts.
+    pub from: f64,
+    /// Where it ends.
+    pub to: f64,
+}
+
+/// One beat.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeatInfo {
+    /// When it falls, in the file's seconds.
+    pub time: f64,
+    /// Whether it starts a bar.
+    pub downbeat: bool,
+}
+
+/// [`Request::PreviewCompare`]'s answer.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comparison {
+    /// The average of the moments' `similarity`.
+    pub similarity: f64,
+    /// The average of the moments' `colorDifference`.
+    pub color_difference: f64,
+    /// Each instant, in the order asked.
+    pub moments: Vec<Moment>,
+    /// A column for each instant: the file's picture on top, the
+    /// timeline's under it, and at the bottom how far apart they are,
+    /// black where they are the same.
+    pub picture: Picture,
+}
+
+/// One instant of a [`Comparison`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Moment {
+    /// The timeline instant.
+    pub time: f64,
+    /// The instant in the file it was held against.
+    pub file_time: f64,
+    /// How alike the two are in light and shape (SSIM), 0 to 1, the same.
+    pub similarity: f64,
+    /// How far apart their colours are on average, 0, the same, to 1.
+    pub color_difference: f64,
 }
 
 /// One title's or shape's painted block, in fractions of the frame, before
@@ -1135,6 +1327,11 @@ pub struct JobStatus {
     /// The written file's picture size, once done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// What a finished job found or made, for one whose answer is more
+    /// than a file: a transcription's `clipId` and `segments`, a reading's
+    /// `file` and `duration`, an analysis as [`MediaAnalysis`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
     /// Why it failed, or that it was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
@@ -1154,6 +1351,7 @@ impl JobStatus {
             fraction: 0.0,
             width: None,
             height: None,
+            result: None,
             error: None,
         }
     }
@@ -1447,6 +1645,39 @@ pub enum Event {
         /// went wrong.
         error: ApiError,
     },
+    /// An analysis moved on.
+    #[serde(rename = "media.progress")]
+    MediaProgress {
+        /// The job.
+        job: String,
+        /// The file.
+        file: String,
+        /// "picture", "sound" or "beats".
+        stage: String,
+        /// How far the stage is, `0..=1`.
+        fraction: f32,
+    },
+    /// An analysis finished. The job is over.
+    #[serde(rename = "media.done")]
+    MediaDone {
+        /// The job.
+        job: String,
+        /// The file.
+        file: String,
+        /// What was found.
+        analysis: Box<MediaAnalysis>,
+    },
+    /// An analysis did not finish. The job is over.
+    #[serde(rename = "media.failed")]
+    MediaFailed {
+        /// The job.
+        job: String,
+        /// The file.
+        file: String,
+        /// Why: [`ErrorCode::Cancelled`] when asked to stop, otherwise what
+        /// went wrong.
+        error: ApiError,
+    },
     /// A model's download moved on.
     #[serde(rename = "models.progress")]
     ModelsProgress {
@@ -1583,6 +1814,9 @@ impl Event {
             | Event::SpeechProgress { job, .. }
             | Event::SpeechDone { job, .. }
             | Event::SpeechFailed { job, .. }
+            | Event::MediaProgress { job, .. }
+            | Event::MediaDone { job, .. }
+            | Event::MediaFailed { job, .. }
             | Event::ReverseProgress { job, .. }
             | Event::ReverseDone { job, .. }
             | Event::ReverseFailed { job, .. } => job,
